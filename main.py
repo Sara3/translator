@@ -54,22 +54,30 @@ class TranslationSession:
 translation_sessions: Dict[str, TranslationSession] = {}
 
 async def translate_text_streaming(text: str, source_lang: str = "en-US", target_lang: str = "de-DE"):
-    """Streaming translation function using OpenAI"""
+    """Streaming translation function using OpenAI with high accuracy for medical contexts"""
+    # Extract language codes for better prompt clarity
+    source_lang_name = source_lang.split('-')[0].upper()  # e.g., "en" -> "EN"
+    target_lang_name = target_lang.split('-')[0].upper()  # e.g., "it" -> "IT"
+    
     messages = [
-        {"role": "system", "content": f"You are a professional real-time translator. Translate the following {source_lang} text to {target_lang}. Provide only the translation, no explanations or additional text."},
+        {"role": "system", "content": f"You are a professional medical interpreter providing real-time translation from {source_lang_name} ({source_lang}) to {target_lang_name} ({target_lang}). Critical requirements:\n1. Provide ONLY the direct, accurate translation - no explanations, notes, or additional commentary\n2. Maintain medical terminology accuracy - preserve exact medical terms and meanings\n3. If transcription contains errors, infer the most likely intended meaning based on medical context\n4. Keep translations clear, precise, and natural for spoken medical conversations\n5. Preserve the speaker's tone and intent while ensuring clarity\n6. Handle common medical phrases and terms with highest accuracy\n7. Never omit or add information - translate exactly what is said"},
         {"role": "user", "content": text}
     ]
     # logging.info(f"Translating text: {text} from {source_lang} to {target_lang}")
     stream = await acompletion(
-        model="gpt-4.1-nano",
+        model="gpt-4o",  # Use full GPT-4o for higher accuracy in medical contexts
         messages=messages,
         stream=True,
-        temperature=0.3,  # Lower temperature for more consistent translations
+        temperature=0.1,  # Lower temperature for more consistent, accurate translations
     )
 
+    full_translation = ""
+    token_count = 0
     async for chunk in stream:
         if chunk.choices[0].delta.content is not None:
             token = chunk.choices[0].delta.content
+            full_translation += token
+            token_count += 1
             # logging.info(f"Received token from llm: {token}")
             yield {
                 "token": token,
@@ -77,6 +85,7 @@ async def translate_text_streaming(text: str, source_lang: str = "en-US", target
                 "type": "text",
             }
 
+    logging.info(f"Translation completed: '{text}' -> '{full_translation}' (sent {token_count} tokens)")
     yield {
         "token": "",
         "type": "text",
@@ -92,11 +101,13 @@ def generate_conversation_relay_twiml(ws_url: str, language: str, tts_provider: 
         tts_provider = "ElevenLabs"  # Default fallback
     
     voice_attr = f' voice="{voice}"' if voice else ''
-    # Set transcription provider based on language
+    
+    # Set transcription provider and model based on language for better accuracy
     if language.startswith('ar-'):
         stt_attr = f' transcriptionProvider="google"'
     else:
-        stt_attr = f' transcriptionProvider="deepgram"'
+        # Use Deepgram with enhanced model for better accuracy
+        stt_attr = f' transcriptionProvider="deepgram" transcriptionModel="nova-2"'
 
     twiml = '''<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -431,6 +442,17 @@ async def source_websocket_endpoint(websocket: WebSocket, session_id: str):
                 # Get session for language configuration
                 if session_id in translation_sessions:
                     session = translation_sessions[session_id]
+                    
+                    # Check if session is fully ready (both calls answered and websockets connected)
+                    if not (session.source_call_answered and session.target_call_answered and 
+                            session.source_websocket and session.target_websocket):
+                        logging.warning(f"Session not fully ready - Source answered: {session.source_call_answered}, "
+                                      f"Target answered: {session.target_call_answered}, "
+                                      f"Source WS: {session.source_websocket is not None}, "
+                                      f"Target WS: {session.target_websocket is not None}")
+                        logging.warning("Skipping source prompt - waiting for both parties to be ready")
+                        continue  # Skip this prompt if session not fully ready
+                    
                     source_lang = session.source_language
                     target_lang = session.target_language
                     
@@ -440,47 +462,25 @@ async def source_websocket_endpoint(websocket: WebSocket, session_id: str):
                     logging.info(f"Target language from session: '{target_lang}'")
                     logging.info(f"Translating: '{prompt}' from {source_lang} to {target_lang}")
 
-                    if not session.target_websocket:
-                        continue  # Skip this prompt if not ready
-
-                    # First, send the original voice to target (in source language)
-                    # COMMENTED OUT: Only send translated text, not original voice
-                    # original_message = {
-                    #     "type": "text",
-                    #     "token": prompt,
-                    #     "last": True,
-                    # }
-                    # await session.target_websocket.send_json(original_message)
-                    # logging.info(f"Sent original source speech to target: {prompt}")
-
-                    # Then, translate and send the translation
-                    translated_text = ""
+                    # BIDIRECTIONAL TRANSLATION: Source speaks → translate to target's language → target hears
+                    # Source speaks source_lang → target hears target_lang
                     try:
+                        event_count = 0
                         async for event in translate_text_streaming(prompt, source_lang, target_lang):
-                            # Only send non-empty tokens
-                            if event.get("token"):
-                                await session.target_websocket.send_json(event)
-                                translated_text += event["token"]
-                                logging.debug(f"Sending translation token to target: {event}")
-                            elif event.get("last"):
-                                # Send the final message with the complete translated text
-                                final_message = {
-                                    "type": "text",
-                                    "token": translated_text,
-                                    "last": True
-                                }
-                                await session.target_websocket.send_json(final_message)
-                                logging.debug(f"Sending final translation message to target with complete text: '{translated_text}'")
+                            # Send each token as it comes to the TARGET (receiver)
+                            # Check for token key existence OR last flag (handles empty strings correctly)
+                            if "token" in event or event.get("last"):
+                                try:
+                                    event_count += 1
+                                    await session.target_websocket.send_json(event)
+                                    logging.debug(f"Sending translation event #{event_count} to target: {event}")
+                                except Exception as send_error:
+                                    logging.error(f"Failed to send translation event to target WebSocket: {send_error}")
+                                    break  # Stop sending if WebSocket is broken
                     except Exception as e:
                         logging.error(f"Translation error in source WebSocket: {e}")
-                        continue # Skip sending this prompt if translation fails
 
-                    logging.info(f"Translated from {source_lang} to {target_lang}: {translated_text}")
-                    logging.info(f"Sent complete translation to target WebSocket: '{translated_text}'")
-
-                    # Play music while waiting for the response (if enabled)
-                    if session.play_waiting_music:
-                        await play_waiting_music(session.source_websocket)
+                    logging.info(f"Source spoke in {source_lang}, target hears in {target_lang}")
 
             if message["type"] == "info":
                 logging.info(f"Source info: {message}")
@@ -542,56 +542,51 @@ async def target_websocket_endpoint(websocket: WebSocket, session_id: str):
                     continue
 
             if message["type"] == "prompt":
-                # Translate target back to source
+                # TWO-WAY TRANSLATION: Target speaks → translate → source hears
                 prompt = message["voicePrompt"]
                 logging.info(f"Target prompt: {prompt}")
 
                 if session_id in translation_sessions:
                     session = translation_sessions[session_id]
+                    
+                    # Check if session is fully ready (both calls answered and websockets connected)
+                    if not (session.source_call_answered and session.target_call_answered and 
+                            session.source_websocket and session.target_websocket):
+                        logging.warning(f"Session not fully ready - Source answered: {session.source_call_answered}, "
+                                      f"Target answered: {session.target_call_answered}, "
+                                      f"Source WS: {session.source_websocket is not None}, "
+                                      f"Target WS: {session.target_websocket is not None}")
+                        logging.warning("Skipping target prompt - waiting for both parties to be ready")
+                        continue  # Skip this prompt if session not fully ready
+                    
                     target_lang = session.target_language
                     source_lang = session.source_language
+                    
+                    # Debug: Log the languages being used
+                    logging.info(f"=== TRANSLATION DEBUG (Target to Source) ===")
+                    logging.info(f"Target language: '{target_lang}'")
+                    logging.info(f"Source language: '{source_lang}'")
+                    logging.info(f"Translating: '{prompt}' from {target_lang} to {source_lang}")
 
-                    if not session.source_websocket:
-                        continue  # Skip this prompt if not ready
-
-                    # First, send the original voice to source (in target language)
-                    # COMMENTED OUT: Only send translated text, not original voice
-                    # original_message = {
-                    #     "type": "text",
-                    #     "token": prompt,
-                    #     "last": True,
-                    # }
-                    # await session.source_websocket.send_json(original_message)
-                    # logging.info(f"Sent original target speech to source: {prompt}")
-
-                    # Then, translate target → source
-                    translated_text = ""
+                    # BIDIRECTIONAL TRANSLATION: Target speaks → translate to source's language → source hears
+                    # Target speaks target_lang → source hears source_lang
                     try:
+                        event_count = 0
                         async for event in translate_text_streaming(prompt, target_lang, source_lang):
-                            # Only send non-empty tokens
-                            if event.get("token"):
-                                await session.source_websocket.send_json(event)
-                                translated_text += event["token"]
-                                logging.debug(f"Sending translation token to source: {event}")
-                            elif event.get("last"):
-                                # Send the final message with the complete translated text
-                                final_message = {
-                                    "type": "text",
-                                    "token": translated_text,
-                                    "last": True
-                                }
-                                await session.source_websocket.send_json(final_message)
-                                logging.debug(f"Sending final translation message to source with complete text: '{translated_text}'")
+                            # Send each token as it comes to the SOURCE (receiver)
+                            # Check for token key existence OR last flag (handles empty strings correctly)
+                            if "token" in event or event.get("last"):
+                                try:
+                                    event_count += 1
+                                    await session.source_websocket.send_json(event)
+                                    logging.debug(f"Sending translation event #{event_count} to source: {event}")
+                                except Exception as send_error:
+                                    logging.error(f"Failed to send translation event to source WebSocket: {send_error}")
+                                    break  # Stop sending if WebSocket is broken
                     except Exception as e:
                         logging.error(f"Translation error in target WebSocket: {e}")
-                        continue # Skip sending this prompt if translation fails
 
-                    logging.info(f"Translated from {target_lang} to {source_lang}: {translated_text}")
-                    logging.info(f"Sent complete translation to source WebSocket: '{translated_text}'")
-
-                    # Play music while waiting for the response
-                    if session.play_waiting_music:
-                        await play_waiting_music(session.target_websocket)
+                    logging.info(f"Target spoke in {target_lang}, source hears in {source_lang}")
 
             if message["type"] == "info":
                 logging.info(f"Target info: {message}")
@@ -676,7 +671,7 @@ async def target_voice_webhook(request: Request, session_id: str):
         ws_url = f"wss://{hostname}/ws/target/{session_id}"
         logging.info(f"Target WebSocket URL: {ws_url}")
 
-        logging.info(f"=== PROCESSING MAIN TARGET WEBHOOK ===")
+        logging.info(f"=== PROCESSING MAIN TARGET WEBHOOK - Generating TwiML ===")
 
         # Get target language and TTS settings from session or defaults
         target_language = "en-US"  # Default fallback
@@ -689,7 +684,7 @@ async def target_voice_webhook(request: Request, session_id: str):
             target_voice = session.target_voice
             # Mark target call as answered (SID should already be set)
             session.target_call_answered = True
-            logging.info(f"Target webhook - Marked call as answered: call_sid={call_sid}, answered={session.target_call_answered}")
+            logging.info(f"Target webhook - Marked call as answered: call_sid={call_sid}, answered={session.target_call_answered}, ws: {session.target_websocket is not None}")
         else:
             logging.warning(f"Target webhook - Session {session_id} not found! Using defaults.")
 
@@ -704,10 +699,7 @@ async def target_voice_webhook(request: Request, session_id: str):
         logging.info(f"Returning TwiML for target call {call_sid} with ConversationRelay")
         logging.info(f"Target TwiML content: {twiml}")
 
-        # Add a small delay to ensure WebSocket is ready
-        import asyncio
-        await asyncio.sleep(0.5)
-
+        logging.info(f"=== MAIN TARGET WEBHOOK - TwiML Response Sent ===")
         return Response(content=twiml, media_type="text/xml")
     except Exception as e:
         logging.error(f"Error in target webhook: {e}")
@@ -772,7 +764,7 @@ async def source_voice_webhook(request: Request, session_id: str):
         ws_url = f"wss://{hostname}/ws/source/{session_id}"
         logging.info(f"Source WebSocket URL: {ws_url}")
 
-        logging.info(f"=== PROCESSING MAIN SOURCE WEBHOOK ===")
+        logging.info(f"=== PROCESSING MAIN SOURCE WEBHOOK - Generating TwiML ===")
 
         # Get source language and TTS settings from session or defaults
         source_language = "en-US"  # Default fallback
@@ -786,7 +778,7 @@ async def source_voice_webhook(request: Request, session_id: str):
             source_voice = session.source_voice or ""
 
             # Log session details before updating
-            logging.info(f"Source webhook - Session found with SID: {session.source_call_sid}, answered: {session.source_call_answered}")
+            logging.info(f"Source webhook - Session found with SID: {session.source_call_sid}, answered: {session.source_call_answered}, ws: {session.source_websocket is not None}")
 
             # Mark source call as answered (SID should already be set)
             session.source_call_answered = True
@@ -808,10 +800,7 @@ async def source_voice_webhook(request: Request, session_id: str):
         logging.info(f"Returning TwiML for source call {call_sid} with ConversationRelay")
         logging.info(f"Source TwiML content: {twiml}")
 
-        # Add a small delay to ensure WebSocket is ready
-        import asyncio
-        await asyncio.sleep(0.5)
-
+        logging.info(f"=== MAIN SOURCE WEBHOOK - TwiML Response Sent ===")
         return Response(content=twiml, media_type="text/xml")
     except Exception as e:
         logging.error(f"Error in source webhook: {e}")
