@@ -1,143 +1,105 @@
-# ConversationRelay Translate - Real-Time Voice Translation for Phone Calls
+# ConversationRelay Translate
 
-A real-time voice translation system built with FastAPI, Twilio, and OpenAI that enables seamless bidirectional voice conversations between speakers of different languages.
+Real-time voice translation for phone calls using FastAPI, Twilio, and OpenAI.
 
-## Overview
+## Quick Start
 
-**ConversationRelay Translate** is a  real-time translation demo that bridges language barriers by providing instant voice-to-voice translation during phone calls. The system automatically creates translation sessions, manages WebSocket connections, and uses OpenAI's GPT-4 for high-quality translations.
-
-## Architecture
-
-### Core Components
-
-1. **Translation Session Management**
-
-   - `TranslationSession` class manages call pairs and WebSocket connections
-   - Tracks source and target call SIDs, phone numbers, and languages
-   - Maintains WebSocket connections for both callers
-
-2. **WebSocket Endpoints**
-
-   - `/ws/source/{session_id}` - Handles source caller websocket
-   - `/ws/target/{session_id}` - Handles target callee websocket
-   - Real-time bidirectional voice processing
-
-3. **Voice Webhooks**
-
-   - `/voice/source/{session_id}` - Outbound call handler for source language speaker
-   - `/voice/target/{session_id}` - Outbound call handler for target language speaker
-
-4. **Translation Engine**
-   - Streaming translation using OpenAI GPT-4
-   - Configurable source and target languages
-   - Real-time token-by-token translation delivery
-
-## How It Works
-
-### Translation Process
-
-```
-Source Caller → WebSocket → Translation Engine → WebSocket → Target Callee
-     ↑                                                            ↓
-     ←───────── WebSocket ← Translation Engine ←────────      WebSocket
-```
-
-## Features
-
-- **Bidirectional Translation**: Both parties can speak and hear in own language
-- **Real-time Translation**: Instant translation with minimal delay
-- **Session Management**: Robust session tracking with automatic cleanup
-- **Configurable Languages**: Environment-based language configuration
-- **Error Handling**: Comprehensive error handling and logging
-- **Scalable Architecture**: FastAPI-based async architecture
-
-### Supported Languages
-
-ConversationRelay supports any language pair available in Twilio's Speech-to-Text (STT) and Text-to-Speech (TTS) services. The demo UI includes a selection of popular languages, though many more are supported:
-
-- `en-US` English US
-- `de-DE` German
-- `es-ES` Spanish
-- `fr-FR` French
-- `it-IT` Italian
-- `ro-RO` Romanian
-- `pt-PT` Portuguese
-- `el-GR` Greek
-- `ja-JP` Japanese
-- `zh-CN` Chinese Mandarin
-- `ar-SA` Arabic
-
-**Default Configuration:**
-
-- **Source Language**: Defaults to `en-US` (English)
-- **Target Language**: Defaults to `de-DE` (German)
-
-## Installation and Setup
-
-### 1. Install Dependencies:
+### 1. Set Up Virtual Environment (Recommended)
 
 ```bash
-uv sync
+# Create virtual environment
+python -m venv venv
+
+# Activate it
+# On macOS/Linux:
+source venv/bin/activate
+
+# On Windows:
+# venv\Scripts\activate
 ```
 
-### 2. Configure Environment:
-
-Create a .env file from the sample:
+### 2. Install Dependencies
 
 ```bash
-cp .env.sample .env    # Linux/Mac
-copy .env.sample .env  # Windows
+pip install -r requirements.txt
 ```
 
-Then update the following variables with your actual values:
+### 3. Configure Environment
+
+Create a `.env` file with your API credentials:
+
+```bash
+# Copy the example file
+cp .env.example .env
+
+# Then edit .env with your actual credentials
+```
+
+Your `.env` file should contain:
 
 ```env
 # Twilio Configuration
 TWILIO_ACCOUNT_SID=your_twilio_account_sid
 TWILIO_AUTH_TOKEN=your_twilio_auth_token
-TWILIO_PHONE_NUMBER=your_twilio_phone_number
-
-# Target Configuration
-TARGET_PHONE_NUMBER=target_phone_number
+TWILIO_PHONE_NUMBER=+1234567890  # Your Twilio phone number
 
 # OpenAI Configuration
-OPENAI_API_KEY=your_openai_api_key
-
-# Language Configuration (Optional)
-SOURCE_LANGUAGE=en-US
-TARGET_LANGUAGE=de-DE
+OPENAI_API_KEY=sk-your_openai_api_key
 ```
 
-### 3. Run the Application:
+**Note**: Phone numbers for callers are entered in the web interface, NOT in the `.env` file.
+
+### 4. Run the Application
 
 ```bash
-uv run  main.py
+python main.py
 ```
 
-### 4. Run Ngrok:
+The server will start on `http://localhost:8080`
+
+### 5. Expose with Ngrok
+
+In a new terminal window:
 
 ```bash
 ngrok http 8080
 ```
 
-### 5. Open Your NGrok URL:
+### 6. Access the Interface
 
-IMPORTANT: Open the public URL given by Ngrok. The demo will not function properly if you open http://localhost:8080
+Open the Ngrok public URL in your browser (e.g., `https://abc123.ngrok.io`)
 
-## Current Status
+**Important**: Use the Ngrok URL, not localhost, as Twilio needs to access your webhooks.
 
-**Phase 1**: ✅ Complete - Bidirectional real-time translation
+### 7. Make a Call
 
-- Source-to-target translation
-- Target-to-source translation
-- Session management
-- WebSocket handling
-- Environment-based configuration
-- Web Interface: Browser-based translation interface
+In the web interface:
+1. Enter the source caller's phone number (international format: +1234567890)
+2. Enter the target caller's phone number (international format: +1234567890)
+3. Select languages for both parties
+4. Click "Start Call"
 
-## Future Enhancements
+Both phones will ring, and once answered, translation begins automatically!
 
-- **Conference Calls**: Multiple participants with different languages
-- **Recording and Transcription**: Call recording with translated transcripts
-- **Mobile App**: Native mobile application
+## Features
 
+- **Bidirectional Translation**: Both parties hear translations in their language
+- **Real-time Streaming**: Instant translation with minimal delay
+- **Multiple Languages**: Support for English, Spanish, French, German, Italian, Arabic, Chinese, and more
+- **Web Interface**: Browser-based call initiation
+- **Session Management**: Automatic cleanup and error handling
+
+## Important Notes
+
+- Phone numbers must be in international format (e.g., +1234567890)
+- For Twilio trial accounts, verify recipient phone numbers first
+
+## Architecture
+
+```
+Source Caller → WebSocket → Translation → WebSocket → Target Caller
+     ↑                                                      ↓
+     ←──────── WebSocket ← Translation ←────────    WebSocket
+```
+
+Each caller speaks in their language and hears translations in real-time.

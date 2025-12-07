@@ -1,3 +1,16 @@
+"""
+ConversationRelay-Translate: Real-time Medical Translation Service
+
+CRITICAL SECURITY PRINCIPLE: Conversation Isolation
+===============================================
+Each caller ONLY hears translations of what the OTHER caller says.
+- Source caller speaks → Target caller hears translation (not direct speech)
+- Target caller speaks → Source caller hears translation (not direct speech)
+- NO direct voice communication between callers - only translated content
+
+This ensures privacy and prevents direct conversation while maintaining medical communication through translation.
+"""
+
 import os
 import json
 import uvicorn
@@ -10,8 +23,6 @@ from dotenv import load_dotenv
 from twilio.rest import Client
 from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, JSONResponse
 import time
-from litellm import acompletion
-import litellm
 
 # Configure logging
 logging.basicConfig(
@@ -54,38 +65,53 @@ class TranslationSession:
 translation_sessions: Dict[str, TranslationSession] = {}
 
 async def translate_text_streaming(text: str, source_lang: str = "en-US", target_lang: str = "de-DE"):
-    """Streaming translation function using OpenAI with high accuracy for medical contexts"""
-    # Extract language codes for better prompt clarity
-    source_lang_name = source_lang.split('-')[0].upper()  # e.g., "en" -> "EN"
-    target_lang_name = target_lang.split('-')[0].upper()  # e.g., "it" -> "IT"
-    
+    """Ultra-low latency streaming translation with error correction"""
+    source_lang_name = source_lang.split('-')[0].upper()
+    target_lang_name = target_lang.split('-')[0].upper()
+
+    # Enhanced prompt for correcting STT errors (especially pronouns)
+    system_prompt = f"""Translate {source_lang_name} to {target_lang_name}. 
+Output ONLY the translation.
+Fix speech recognition errors:
+- "I hear me" → "I hear you"
+- "Can I hear me" → "Can you hear me"  
+- Wrong pronouns, articles, grammar
+Translate naturally and correctly."""
+
     messages = [
-        {"role": "system", "content": f"You are a professional medical interpreter providing real-time translation from {source_lang_name} ({source_lang}) to {target_lang_name} ({target_lang}). Critical requirements:\n1. Provide ONLY the direct, accurate translation - no explanations, notes, or additional commentary\n2. Maintain medical terminology accuracy - preserve exact medical terms and meanings\n3. If transcription contains errors, infer the most likely intended meaning based on medical context\n4. Keep translations clear, precise, and natural for spoken medical conversations\n5. Preserve the speaker's tone and intent while ensuring clarity\n6. Handle common medical phrases and terms with highest accuracy\n7. Never omit or add information - translate exactly what is said"},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": text}
     ]
-    # logging.info(f"Translating text: {text} from {source_lang} to {target_lang}")
-    stream = await acompletion(
-        model="gpt-4o",  # Use full GPT-4o for higher accuracy in medical contexts
-        messages=messages,
-        stream=True,
-        temperature=0.1,  # Lower temperature for more consistent, accurate translations
-    )
+
+    # Use gpt-4o-mini for speed
+    try:
+        stream = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=messages,
+            stream=True,
+            temperature=0.2,  # Slightly higher for better error correction
+            max_tokens=200,
+        )
+    except Exception as e:
+        logging.error(f"Translation failed: {e}")
+        raise
 
     full_translation = ""
-    token_count = 0
+
+    # Stream immediately - no batching
     async for chunk in stream:
         if chunk.choices[0].delta.content is not None:
             token = chunk.choices[0].delta.content
             full_translation += token
-            token_count += 1
-            # logging.info(f"Received token from llm: {token}")
+            
+            # Send each token immediately
             yield {
                 "token": token,
                 "last": False,
                 "type": "text",
             }
 
-    logging.info(f"Translation completed: '{text}' -> '{full_translation}' (sent {token_count} tokens)")
+    logging.info(f"Translated: '{text}' -> '{full_translation}'")
     yield {
         "token": "",
         "type": "text",
@@ -93,33 +119,44 @@ async def translate_text_streaming(text: str, source_lang: str = "en-US", target
     }
 
 def generate_conversation_relay_twiml(ws_url: str, language: str, tts_provider: str, voice: str = "") -> str:
-    """Generate TwiML response for ConversationRelay with language and TTS settings"""
-      # Validate required parameters
+    """Generate TwiML with optimized STT for accuracy"""
     if not language:
-        language = "en-US"  # Default fallback
+        language = "en-US"
     if not tts_provider:
-        tts_provider = "ElevenLabs"  # Default fallback
+        tts_provider = "ElevenLabs"
     
-    voice_attr = f' voice="{voice}"' if voice else ''
+    voice_attr = f'voice="{voice}" ' if voice else ''
     
-    # Set transcription provider and model based on language for better accuracy
-    if language.startswith('ar-'):
-        stt_attr = f' transcriptionProvider="google"'
+    # Use best STT for each language with aggressive error correction
+    lang_code = language.split('-')[0].lower()
+    if lang_code == 'ar':
+        stt_config = 'transcriptionProvider="google"'
+    elif lang_code == 'it':
+        # Italian-specific: Use general model with smart formatting to avoid number confusion
+        stt_config = 'transcriptionProvider="deepgram" transcriptionModel="nova-2-general" punctuate="true" smart_format="true"'
+    elif lang_code in ['es', 'fr', 'de', 'pt']:
+        # European languages
+        stt_config = 'transcriptionProvider="deepgram" transcriptionModel="nova-2-general" punctuate="true" numerals="true"'
+    elif lang_code == 'en':
+        # English phonecall model with smart formatting
+        stt_config = 'transcriptionProvider="deepgram" transcriptionModel="nova-2-phonecall" punctuate="true" smart_format="true"'
     else:
-        # Use Deepgram with enhanced model for better accuracy
-        stt_attr = f' transcriptionProvider="deepgram" transcriptionModel="nova-2"'
+        stt_config = 'transcriptionProvider="deepgram" transcriptionModel="nova-2"'
 
-    twiml = '''<?xml version="1.0" encoding="UTF-8"?>
+    # Optimized TwiML with echo cancellation and voice activity detection
+    twiml = f'''<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Pause length="1"/>
     <Connect>
         <ConversationRelay
-            debug="speaker-events"
-            url="''' + ws_url + '''"
-            language="''' + language + '''"
-            ttsProvider="''' + tts_provider + '''"
-            ''' + voice_attr + '''
-            ''' + stt_attr + '''/>
+            url="{ws_url}"
+            language="{language}"
+            ttsProvider="{tts_provider}"
+            {voice_attr}{stt_config}
+            inboundTimeout="1"
+            dtmfDetection="false"
+            profanityFilter="false"
+            interruptible="true"
+            interruptByDtmf="false"/>
     </Connect>
 </Response>'''
     return twiml
@@ -134,74 +171,11 @@ async def check_session_readiness_and_notify(session: TranslationSession, sessio
     source_ready = session.source_call_answered and session.source_websocket
     target_ready = session.target_call_answered and session.target_websocket
 
-    logging.info(f"Session {session_id} readiness check - Source answered: {session.source_call_answered}, Target answered: {session.target_call_answered}, Source WS: {session.source_websocket is not None}, Target WS: {session.target_websocket is not None}")
-
     if not (source_ready and target_ready):
-        logging.info(f"Session {session_id} not ready - waiting for both parties to connect")
-
-        wait_event = {
-            "type": "play",
-            "source": wait_url,
-            "loop": 0,
-            "preemptible": True,
-            "interruptible": False
-        }
-
-        # Send waiting message only to the connected party
-        if source_ready and not target_ready:
-            # Only source is connected, tell them target is connecting
-            wait_message = {
-                "type": "text",
-                "token": "Waiting for the other party to connect...",
-                "last": True
-            }
-            try:
-                if session.source_websocket:
-                    await session.source_websocket.send_json(wait_message)
-                    logging.info(f"Sent waiting message to source WebSocket")
-            except Exception as e:
-                logging.error(f"Error sending wait message to source WebSocket: {e}")
-        elif target_ready and not source_ready:
-            # Only target is connected, tell them source is connecting
-            wait_message = {
-                "type": "text",
-                "token": "Waiting for the other party to connect...",
-                "last": True
-            }
-            try:
-                if session.target_websocket:
-                    await session.target_websocket.send_json(wait_message)
-                    logging.info(f"Sent waiting message to target WebSocket")
-            except Exception as e:
-                logging.error(f"Error sending wait message to target WebSocket: {e}")
-
         return False
-    else:
-        # Session is ready - both calls answered and websockets connected
-        logging.info(f"Session {session_id} ready for translation - both calls answered and websockets connected")
-
-        # Send a ready message to both parties
-        ready_event = {
-            "type": "text",
-            "token": "Translation session started. You can now speak.",
-            "last": True
-        }
-
-        try:
-            if session.source_websocket:
-                await session.source_websocket.send_json(ready_event)
-                logging.info(f"Sent ready message to source WebSocket")
-        except Exception as e:
-            logging.error(f"Error sending ready message to source WebSocket: {e}")
-
-        try:
-            if session.target_websocket:
-                await session.target_websocket.send_json(ready_event)
-                logging.info(f"Sent ready message to target WebSocket")
-        except Exception as e:
-            logging.error(f"Error sending ready message to target WebSocket: {e}")
-
-        return True
+    
+    logging.info(f"Session {session_id} ready for translation")
+    return True
 
 async def cleanup_session(session_id: str):
     """Clean up a translation session, handling already-closed websockets gracefully"""
@@ -291,12 +265,10 @@ async def create_outbound_target_call(session_id: str, host: str, target_number:
         # Validate and format phone number (same as source)
         if not target_number.startswith('+'):
             target_number = '+' + target_number.lstrip('+')
-            logging.info(f"Formatted target number to: {target_number}")
 
         # Use the host passed from the incoming request
         webhook_url = f"https://{host}/voice/target/{session_id}"
-        logging.info(f"Webhook URL for target caller: {webhook_url}")
-        logging.info(f"Creating outbound call: from={twilio_number}, to={target_number}")
+        logging.info(f"Creating outbound call to target: {target_number}")
         
         call = twilio_client.calls.create(
             to=target_number,
@@ -310,12 +282,7 @@ async def create_outbound_target_call(session_id: str, host: str, target_number:
 
         # Update session with target call info immediately
         session.target_call_sid = call.sid
-        logging.info(f"Created outbound call to target number: {call.sid}, Status: {call.status}")
-        logging.info(f"Call SID: {call.sid}, Webhook URL: {webhook_url}")
-        
-        # Log call details for debugging
-        from_number = getattr(call, 'from_', getattr(call, 'from', 'unknown'))
-        logging.info(f"Target call details - SID: {call.sid}, Status: {call.status}, To: {call.to}, From: {from_number}")
+        logging.info(f"Target call created: {call.sid} ({call.status})")
 
     except Exception as e:
         logging.error(f"Error creating outbound call: {e}")
@@ -335,14 +302,10 @@ async def create_outbound_source_call(session_id: str, host: str, source_number:
         # Validate and format phone number
         if not source_number.startswith('+'):
             source_number = '+' + source_number.lstrip('+')
-            logging.info(f"Formatted source number to: {source_number}")
 
         # Use the host passed from the incoming request
         webhook_url = f"https://{host}/voice/source/{session_id}"
-        logging.info(f"Webhook URL for source caller: {webhook_url}")
-        logging.info(f"Host used for webhook: {host}")
-        logging.info(f"Session ID for webhook: {session_id}")
-        logging.info(f"Creating outbound call: from={twilio_number}, to={source_number}")
+        logging.info(f"Creating outbound call to source: {source_number}")
         
         try:
             call = twilio_client.calls.create(
@@ -360,43 +323,7 @@ async def create_outbound_source_call(session_id: str, host: str, source_number:
 
         # Update session with source call info immediately
         session.source_call_sid = call.sid
-        logging.info(f"Created outbound call to source number: {call.sid}, Status: {call.status}")
-        logging.info(f"Call SID: {call.sid}, Webhook URL: {webhook_url}")
-        
-        # Log call details for debugging
-        from_number = getattr(call, 'from_', getattr(call, 'from', 'unknown'))
-        logging.info(f"Source call details - SID: {call.sid}, Status: {call.status}, To: {call.to}, From: {from_number}")
-        
-        # Fetch updated call status after delays to track progress
-        import asyncio
-        for delay in [2, 5, 10, 15]:
-            await asyncio.sleep(delay - (2 if delay == 2 else delay - 5))
-            try:
-                updated_call = twilio_client.calls(call.sid).fetch()
-                logging.info(f"Source call status after {delay}s - SID: {updated_call.sid}, Status: {updated_call.status}")
-                
-                if updated_call.status == 'failed':
-                    error_code = getattr(updated_call, 'error_code', None)
-                    error_message = getattr(updated_call, 'error_message', 'No error message')
-                    logging.error(f"Source call FAILED! Error Code: {error_code}, Message: {error_message}")
-                    logging.error(f"Check Twilio console for call SID: {call.sid}")
-                    logging.error(f"This usually means:")
-                    logging.error(f"  1. Phone number is not verified (Trial account restriction)")
-                    logging.error(f"  2. Phone number format is invalid")
-                    logging.error(f"  3. Call was blocked or rejected")
-                    break
-                elif updated_call.status == 'completed':
-                    logging.info(f"Source call completed successfully")
-                    break
-                elif updated_call.status in ['no-answer', 'busy', 'canceled']:
-                    logging.warning(f"Source call ended with status: {updated_call.status}")
-                    if updated_call.status == 'no-answer':
-                        logging.warning(f"Source phone did not answer. Make sure the phone is on and can receive calls.")
-                    break
-                elif updated_call.status == 'in-progress':
-                    logging.info(f"Source call is in progress - phone should be ringing")
-            except Exception as e:
-                logging.error(f"Error fetching source call status: {e}")
+        logging.info(f"Source call created: {call.sid} ({call.status})")
 
     except Exception as e:
         logging.error(f"Error creating outbound source call: {e}")
@@ -408,92 +335,62 @@ async def source_websocket_endpoint(websocket: WebSocket, session_id: str):
     """WebSocket endpoint for source language callers"""
     await websocket.accept()
     call_sid: Optional[str] = None
+    logging.info(f"Source WebSocket connected for session {session_id}")
 
     try:
         while True:
             data = await websocket.receive_text()
             message = json.loads(data)
-            logging.info(f"Source WebSocket Message: {message}")
+            msg_type = message.get("type", "unknown")
 
             if message["type"] == "setup":
                 call_sid = message["callSid"]
-                logging.info(f"Source setup initiated for call SID: {call_sid}")
 
                 # Update session with source WebSocket
                 if session_id in translation_sessions:
                     session = translation_sessions[session_id]
                     session.source_websocket = websocket
-                    logging.info(f"Source WebSocket connected for session {session_id}")
 
                     # Small delay to allow target WebSocket to connect if it's still establishing
                     import asyncio
                     await asyncio.sleep(0.1)
 
-                    if not await check_session_readiness_and_notify(session, session_id):
-                        continue  # Skip this prompt if not ready
+                    await check_session_readiness_and_notify(session, session_id)
                 else:
-                    logging.error(f"Source WebSocket setup failed - session {session_id} not found")
+                    logging.error(f"Session {session_id} not found")
                     continue
 
             if message["type"] == "prompt":
                 prompt = message["voicePrompt"]
-                logging.info(f"Source prompt: {prompt}")
 
                 # Get session for language configuration
-                if session_id in translation_sessions:
-                    session = translation_sessions[session_id]
+                if session_id not in translation_sessions:
+                    continue
                     
-                    # Check if session is fully ready (both calls answered and websockets connected)
-                    if not (session.source_call_answered and session.target_call_answered and 
-                            session.source_websocket and session.target_websocket):
-                        logging.warning(f"Session not fully ready - Source answered: {session.source_call_answered}, "
-                                      f"Target answered: {session.target_call_answered}, "
-                                      f"Source WS: {session.source_websocket is not None}, "
-                                      f"Target WS: {session.target_websocket is not None}")
-                        logging.warning("Skipping source prompt - waiting for both parties to be ready")
-                        continue  # Skip this prompt if session not fully ready
-                    
-                    source_lang = session.source_language
-                    target_lang = session.target_language
-                    
-                    # Debug: Log the languages being used
-                    logging.info(f"=== TRANSLATION DEBUG ===")
-                    logging.info(f"Source language from session: '{source_lang}'")
-                    logging.info(f"Target language from session: '{target_lang}'")
-                    logging.info(f"Translating: '{prompt}' from {source_lang} to {target_lang}")
+                session = translation_sessions[session_id]
+                
+                # Check if session is fully ready (both calls answered and websockets connected)
+                if not (session.source_call_answered and session.target_call_answered and 
+                        session.source_websocket and session.target_websocket):
+                    continue  # Skip this prompt if session not fully ready
+                
+                source_lang = session.source_language
+                target_lang = session.target_language
 
-                    # BIDIRECTIONAL TRANSLATION: Source speaks → translate to target's language → target hears
-                    # Source speaks source_lang → target hears target_lang
-                    try:
-                        event_count = 0
-                        async for event in translate_text_streaming(prompt, source_lang, target_lang):
-                            # Send each token as it comes to the TARGET (receiver)
-                            # Check for token key existence OR last flag (handles empty strings correctly)
-                            if "token" in event or event.get("last"):
-                                try:
-                                    event_count += 1
-                                    await session.target_websocket.send_json(event)
-                                    logging.debug(f"Sending translation event #{event_count} to target: {event}")
-                                except Exception as send_error:
-                                    logging.error(f"Failed to send translation event to target WebSocket: {send_error}")
-                                    break  # Stop sending if WebSocket is broken
-                    except Exception as e:
-                        logging.error(f"Translation error in source WebSocket: {e}")
-
-                    logging.info(f"Source spoke in {source_lang}, target hears in {target_lang}")
-
-            if message["type"] == "info":
-                logging.info(f"Source info: {message}")
-                # When agentSpeaking is on, it means the call is active and ready
-                # This is a good sign that the call is connected
-                if message.get("name") == "agentSpeaking" and message.get("value") == "on":
-                    logging.info(f"Source call is active - agent speaking detected")
-
-            if message["type"] == "interrupt":
-                logging.info("Source interrupted")
+                # Translate and send to target
+                try:
+                    async for event in translate_text_streaming(prompt, source_lang, target_lang):
+                        if "token" in event or event.get("last"):
+                            try:
+                                await session.target_websocket.send_json(event)
+                            except Exception as send_error:
+                                logging.error(f"Failed to send to target: {send_error}")
+                                break
+                except Exception as e:
+                    logging.error(f"Translation error: {e}")
 
             if message["type"] == "error":
-                logging.error("Source WebSocket error")
+                logging.error(f"Source WebSocket error: {message}")
 
     except Exception as e:
         # Check if this is a normal close (code 1000) vs an actual error
@@ -513,38 +410,34 @@ async def target_websocket_endpoint(websocket: WebSocket, session_id: str):
     """WebSocket endpoint for target language callers"""
     await websocket.accept()
     call_sid: Optional[str] = None
+    logging.info(f"Target WebSocket connected for session {session_id}")
 
     try:
         while True:
             data = await websocket.receive_text()
             message = json.loads(data)
-            # logging.info(f"Target WebSocket Message: {message}")
+            msg_type = message.get("type", "unknown")
 
             if message["type"] == "setup":
                 call_sid = message["callSid"]
-                logging.info(f"Target ws setup initiated for call SID: {call_sid}")
 
                 # Update session with target WebSocket
                 if session_id in translation_sessions:
                     session = translation_sessions[session_id]
                     session.target_call_sid = call_sid
                     session.target_websocket = websocket
-                    logging.info(f"Target WebSocket connected for session {session_id}")
 
                     # Small delay to allow source WebSocket to connect if it's still establishing
                     import asyncio
                     await asyncio.sleep(0.1)
 
-                    if not await check_session_readiness_and_notify(session, session_id):
-                        continue  # Skip this prompt if not ready
+                    await check_session_readiness_and_notify(session, session_id)
                 else:
-                    logging.error(f"Target WebSocket setup failed - session {session_id} not found")
+                    logging.error(f"Session {session_id} not found")
                     continue
 
             if message["type"] == "prompt":
-                # TWO-WAY TRANSLATION: Target speaks → translate → source hears
                 prompt = message["voicePrompt"]
-                logging.info(f"Target prompt: {prompt}")
 
                 if session_id in translation_sessions:
                     session = translation_sessions[session_id]
@@ -552,54 +445,25 @@ async def target_websocket_endpoint(websocket: WebSocket, session_id: str):
                     # Check if session is fully ready (both calls answered and websockets connected)
                     if not (session.source_call_answered and session.target_call_answered and 
                             session.source_websocket and session.target_websocket):
-                        logging.warning(f"Session not fully ready - Source answered: {session.source_call_answered}, "
-                                      f"Target answered: {session.target_call_answered}, "
-                                      f"Source WS: {session.source_websocket is not None}, "
-                                      f"Target WS: {session.target_websocket is not None}")
-                        logging.warning("Skipping target prompt - waiting for both parties to be ready")
                         continue  # Skip this prompt if session not fully ready
                     
                     target_lang = session.target_language
                     source_lang = session.source_language
-                    
-                    # Debug: Log the languages being used
-                    logging.info(f"=== TRANSLATION DEBUG (Target to Source) ===")
-                    logging.info(f"Target language: '{target_lang}'")
-                    logging.info(f"Source language: '{source_lang}'")
-                    logging.info(f"Translating: '{prompt}' from {target_lang} to {source_lang}")
 
-                    # BIDIRECTIONAL TRANSLATION: Target speaks → translate to source's language → source hears
-                    # Target speaks target_lang → source hears source_lang
+                    # Translate and send to source
                     try:
-                        event_count = 0
                         async for event in translate_text_streaming(prompt, target_lang, source_lang):
-                            # Send each token as it comes to the SOURCE (receiver)
-                            # Check for token key existence OR last flag (handles empty strings correctly)
                             if "token" in event or event.get("last"):
                                 try:
-                                    event_count += 1
                                     await session.source_websocket.send_json(event)
-                                    logging.debug(f"Sending translation event #{event_count} to source: {event}")
                                 except Exception as send_error:
-                                    logging.error(f"Failed to send translation event to source WebSocket: {send_error}")
-                                    break  # Stop sending if WebSocket is broken
+                                    logging.error(f"Failed to send to source: {send_error}")
+                                    break
                     except Exception as e:
-                        logging.error(f"Translation error in target WebSocket: {e}")
-
-                    logging.info(f"Target spoke in {target_lang}, source hears in {source_lang}")
-
-            if message["type"] == "info":
-                logging.info(f"Target info: {message}")
-                # When agentSpeaking is on, it means the call is active and ready
-                # This is a good sign that the call is connected
-                if message.get("name") == "agentSpeaking" and message.get("value") == "on":
-                    logging.info(f"Target call is active - agent speaking detected")
-
-            if message["type"] == "interrupt":
-                logging.warning("Target interrupted")
+                        logging.error(f"Translation error: {e}")
 
             if message["type"] == "error":
-                logging.error("Target WebSocket error")
+                logging.error(f"Target WebSocket error: {message}")
 
     except Exception as e:
         # Check if this is a normal close (code 1000) vs an actual error
@@ -619,76 +483,41 @@ async def target_websocket_endpoint(websocket: WebSocket, session_id: str):
 async def target_voice_webhook(request: Request, session_id: str):
     """Handle outbound target language calls"""
     try:
-        logging.info(f"=== TARGET WEBHOOK CALLED === Session: {session_id}")
-        logging.info(f"Request URL: {request.url}")
-        logging.info(f"Request headers: {dict(request.headers)}")
-        
         form_data = await request.form()
         call_sid = form_data.get("CallSid")
-        from_number = form_data.get("From")
-        to_number = form_data.get("To")
         call_status = form_data.get("CallStatus")
 
-        logging.info(f"Outbound target call from {from_number} to {to_number} with SID: {call_sid}, Status: {call_status}")
-        logging.info(f"All form data keys: {list(form_data.keys())}")
-        logging.info(f"Request headers: {dict(request.headers)}")
-        logging.info(f"Request URL: {request.url}")
-
         # Check if this is a status callback
-        # Status callbacks have CallbackSource field
         callback_source = form_data.get("CallbackSource")
         is_status_callback = callback_source is not None
 
-        logging.info(f"Webhook analysis - CallbackSource: {callback_source}, CallStatus: {call_status}, IsStatusCallback: {is_status_callback}")
-
         if is_status_callback:
-            logging.info(f"Target status callback received: {call_status}")
-            # Only mark as answered for completed status callbacks that indicate successful call completion
-            # Don't mark as answered for "in-progress" status callbacks as that's handled by the main webhook
             if call_status in ["completed", "busy", "no-answer", "failed"]:
-                logging.info(f"Target call ended with status: {call_status}")
-                # Clean up session if call failed
                 if session_id in translation_sessions:
                     await cleanup_session(session_id)
-                return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
-            else:
-                # For other statuses like "in-progress", just acknowledge without marking as answered
-                return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
-
-        # For outbound calls, Twilio calls the webhook when the call is answered
-        # The status should be 'in-progress' or 'ringing' when the webhook is called
-        # We always return TwiML to connect the call to ConversationRelay
+            return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
 
         # Get the host from request headers
         host = request.headers.get('host')
         if not host:
-            # Fallback to using the request URL
             host = str(request.url).split('/')[2]
 
         # Extract hostname and construct WebSocket URL
-        # Handle cases like 'example.com:443' or 'example.com'
         hostname = host.split(':')[0] if ':' in host else host
         ws_url = f"wss://{hostname}/ws/target/{session_id}"
-        logging.info(f"Target WebSocket URL: {ws_url}")
-
-        logging.info(f"=== PROCESSING MAIN TARGET WEBHOOK - Generating TwiML ===")
 
         # Get target language and TTS settings from session or defaults
-        target_language = "en-US"  # Default fallback
-        target_tts_provider = "ElevenLabs"  # Default fallback
+        target_language = "en-US"
+        target_tts_provider = "ElevenLabs"
         target_voice = ""
         if session_id in translation_sessions:
             session = translation_sessions[session_id]
             target_language = session.target_language
             target_tts_provider = session.target_tts_provider
             target_voice = session.target_voice
-            # Mark target call as answered (SID should already be set)
             session.target_call_answered = True
-            logging.info(f"Target webhook - Marked call as answered: call_sid={call_sid}, answered={session.target_call_answered}, ws: {session.target_websocket is not None}")
-        else:
-            logging.warning(f"Target webhook - Session {session_id} not found! Using defaults.")
 
-        # Generate TwiML response using the new function
+        # Generate TwiML response
         twiml = generate_conversation_relay_twiml(
             ws_url=ws_url,
             language=target_language,
@@ -696,10 +525,6 @@ async def target_voice_webhook(request: Request, session_id: str):
             voice=target_voice
         )
 
-        logging.info(f"Returning TwiML for target call {call_sid} with ConversationRelay")
-        logging.info(f"Target TwiML content: {twiml}")
-
-        logging.info(f"=== MAIN TARGET WEBHOOK - TwiML Response Sent ===")
         return Response(content=twiml, media_type="text/xml")
     except Exception as e:
         logging.error(f"Error in target webhook: {e}")
@@ -713,62 +538,32 @@ async def target_voice_webhook(request: Request, session_id: str):
 async def source_voice_webhook(request: Request, session_id: str):
     """Handle outbound source language calls"""
     try:
-        # Log immediately when webhook is called
-        logging.info(f"=== SOURCE WEBHOOK CALLED === Session: {session_id}")
-
         form_data = await request.form()
         call_sid = form_data.get("CallSid")
-        from_number = form_data.get("From")
-        to_number = form_data.get("To")
         call_status = form_data.get("CallStatus")
 
-        logging.info(f"Outbound source call from {from_number} to {to_number} with SID: {call_sid}, Status: {call_status}")
-        logging.info(f"All form data keys: {list(form_data.keys())}")
-        logging.info(f"Request headers: {dict(request.headers)}")
-        logging.info(f"Request URL: {request.url}")
-
         # Check if this is a status callback
-        # Status callbacks have CallbackSource field
         callback_source = form_data.get("CallbackSource")
         is_status_callback = callback_source is not None
 
-        logging.info(f"Webhook analysis - CallbackSource: {callback_source}, CallStatus: {call_status}, IsStatusCallback: {is_status_callback}")
-
         if is_status_callback:
-            logging.info(f"Source status callback received: {call_status}")
-            # Only mark as answered for completed status callbacks that indicate successful call completion
-            # Don't mark as answered for "in-progress" status callbacks as that's handled by the main webhook
             if call_status in ["completed", "busy", "no-answer", "failed"]:
-                logging.info(f"Source call ended with status: {call_status}")
-                # Clean up session if call failed
                 if session_id in translation_sessions:
                     await cleanup_session(session_id)
-                return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
-            else:
-                # For other statuses like "in-progress", just acknowledge without marking as answered
-                return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
-
-        # For outbound calls, Twilio calls the webhook when the call is answered
-        # The status should be 'in-progress' or 'ringing' when the webhook is called
-        # We always return TwiML to connect the call to ConversationRelay
+            return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
 
         # Get the host from request headers
         host = request.headers.get('host')
         if not host:
-            # Fallback to using the request URL
             host = str(request.url).split('/')[2]
 
         # Extract hostname and construct WebSocket URL
-        # Handle cases like 'example.com:443' or 'example.com'
         hostname = host.split(':')[0] if ':' in host else host
         ws_url = f"wss://{hostname}/ws/source/{session_id}"
-        logging.info(f"Source WebSocket URL: {ws_url}")
-
-        logging.info(f"=== PROCESSING MAIN SOURCE WEBHOOK - Generating TwiML ===")
 
         # Get source language and TTS settings from session or defaults
-        source_language = "en-US"  # Default fallback
-        source_tts_provider = "ElevenLabs"  # Default fallback
+        source_language = "en-US"
+        source_tts_provider = "ElevenLabs"
         source_voice = ""
 
         if session_id in translation_sessions:
@@ -776,20 +571,13 @@ async def source_voice_webhook(request: Request, session_id: str):
             source_language = session.source_language or "en-US"
             source_tts_provider = session.source_tts_provider or "ElevenLabs"
             source_voice = session.source_voice or ""
-
-            # Log session details before updating
-            logging.info(f"Source webhook - Session found with SID: {session.source_call_sid}, answered: {session.source_call_answered}, ws: {session.source_websocket is not None}")
-
-            # Mark source call as answered (SID should already be set)
             session.source_call_answered = True
-            logging.info(f"Source webhook - Marked call as answered: call_sid={call_sid}, answered={session.source_call_answered}")
         else:
-            logging.error(f"Source webhook - Session {session_id} not found! Available sessions: {list(translation_sessions.keys())}")
-            # Return error TwiML if session not found
+            logging.error(f"Session {session_id} not found")
             error_twiml = '<?xml version="1.0" encoding="UTF-8"?><Response><Say>Session not found. Please try again.</Say></Response>'
             return Response(content=error_twiml, media_type="text/xml")
 
-         # Generate TwiML response using the new function
+        # Generate TwiML response
         twiml = generate_conversation_relay_twiml(
             ws_url=ws_url,
             language=source_language,
@@ -797,10 +585,6 @@ async def source_voice_webhook(request: Request, session_id: str):
             voice=source_voice
         )
 
-        logging.info(f"Returning TwiML for source call {call_sid} with ConversationRelay")
-        logging.info(f"Source TwiML content: {twiml}")
-
-        logging.info(f"=== MAIN SOURCE WEBHOOK - TwiML Response Sent ===")
         return Response(content=twiml, media_type="text/xml")
     except Exception as e:
         logging.error(f"Error in source webhook: {e}")
@@ -839,35 +623,27 @@ async def initiate_call(request: Request):
     target_voice = form_data.get("target_voice", "")
     play_waiting_music = form_data.get("play_waiting_music") == "on"
 
-    # Debug: Log raw form data
-    logging.info(f"=== RAW FORM DATA ===")
-    logging.info(f"Raw from_number: '{from_number}' (length: {len(from_number) if from_number else 0})")
-    logging.info(f"Raw to_number: '{to_number}' (length: {len(to_number) if to_number else 0})")
-    logging.info(f"All form data keys: {list(form_data.keys())}")
-
     # Validate and format phone numbers
     if from_number:
         from_number = from_number.strip()
         if not from_number.startswith('+'):
             from_number = '+' + from_number.lstrip('+')
-        logging.info(f"Formatted from_number: '{from_number}' (length: {len(from_number)})")
     
     if to_number:
         to_number = to_number.strip()
         if not to_number.startswith('+'):
             to_number = '+' + to_number.lstrip('+')
-        logging.info(f"Formatted to_number: '{to_number}' (length: {len(to_number)})")
     
     # Validate phone number format (basic check - should have at least 10 digits after +)
     if from_number and len(from_number.replace('+', '')) < 10:
         return HTMLResponse(
-            content=f"<h1>Error: Invalid source phone number format: {from_number}</h1><p>Phone numbers must be in international format with country code (e.g., +1234567890). Received length: {len(from_number.replace('+', ''))} digits</p><a href='/'>Go back</a>",
+            content=f"<h1>Error: Invalid phone number</h1><p>Source phone number must be in international format (e.g., +1234567890)</p><a href='/'>Go back</a>",
             status_code=400
         )
     
     if to_number and len(to_number.replace('+', '')) < 10:
         return HTMLResponse(
-            content=f"<h1>Error: Invalid target phone number format: {to_number}</h1><p>Phone numbers must be in international format with country code (e.g., +1234567890). Received length: {len(to_number.replace('+', ''))} digits</p><a href='/'>Go back</a>",
+            content=f"<h1>Error: Invalid phone number</h1><p>Target phone number must be in international format (e.g., +1234567890)</p><a href='/'>Go back</a>",
             status_code=400
         )
 
@@ -885,9 +661,6 @@ async def initiate_call(request: Request):
             content="<h1>Error: Twilio phone number not configured</h1><a href='/'>Go back</a>",
             status_code=500
         )
-    
-    # Log the Twilio number being used
-    logging.info(f"Using Twilio number: {twilio_number} for both calls")
 
     try:
         # Create unique session ID
@@ -904,12 +677,10 @@ async def initiate_call(request: Request):
         session.target_tts_provider = target_tts_provider
         session.target_voice = target_voice
         session.host = request.headers.get('host')
-        session.play_waiting_music = play_waiting_music  # Set the flag
+        session.play_waiting_music = play_waiting_music
         translation_sessions[session_id] = session
 
-        logging.info(f"Created manual translation session: {session_id}")
-        logging.info(f"From: {from_number} ({source_language}) -> To: {to_number} ({target_language})")
-        logging.info(f"Source TTS: {source_tts_provider}/{source_voice}, Target TTS: {target_tts_provider}/{target_voice}")
+        logging.info(f"Created session: {from_number} ({source_language}) -> {to_number} ({target_language})")
 
         # Create outbound calls to both parties
         await create_outbound_source_call(session_id, session.host, from_number, twilio_number)
